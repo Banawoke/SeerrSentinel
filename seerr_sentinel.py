@@ -53,8 +53,8 @@ _ALL_OPTIONAL_VARS = {
     "KEEP_REQUESTS_OLDER_THAN_DAYS": "14",
     "DELETE_NOT_MANAGED_JELLYSEERR": "true",
     "PARTIAL_CLEANUP_ENABLED": "true",
-    "STUCK_DOWNLOAD_MINUTES": "20.0",
-    "MAX_DOWNLOAD_HOURS": "6.0",
+    "STUCK_DOWNLOAD_MINUTES": "10.0",
+    "MAX_DOWNLOAD_HOURS": "4.0",
     "DAEMON_INTERVAL_SECONDS": "60",
     "SEARCH_INTERVAL_MINUTES": "15",
     "CLEAN_INTERVAL_MINUTES": "240",
@@ -313,9 +313,14 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
 
     # search
-    subparsers.add_parser(
+    search_p = subparsers.add_parser(
         "search",
         help="Trigger Radarr/Sonarr searches for missing media",
+    )
+    search_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Simulation without triggering searches or deleting downloads",
     )
 
     # clean
@@ -347,7 +352,7 @@ def _build_parser() -> argparse.ArgumentParser:
     all_p.add_argument(
         "--dry-run",
         action="store_true",
-        help="Dry-run mode for the clean step",
+        help="Dry-run mode for the search and clean steps",
     )
 
     # daemon
@@ -355,7 +360,7 @@ def _build_parser() -> argparse.ArgumentParser:
     daemon_p.add_argument(
         "--dry-run",
         action="store_true",
-        help="Dry-run mode for the clean step",
+        help="Dry-run mode for the search and clean steps",
     )
     daemon_p.add_argument(
         "--interval",
@@ -387,7 +392,8 @@ def main() -> None:
     if args.command == "search":
         rc = _cmd_health_check(compact=True)
         if rc == 1: sys.exit(1)
-        sys.exit(_run_script("sentinel_search.py"))
+        extra = ["--dry-run"] if args.dry_run else []
+        sys.exit(_run_script("sentinel_search.py", extra))
 
     elif args.command == "clean":
         rc = _cmd_health_check(compact=True)
@@ -470,7 +476,8 @@ def main() -> None:
             if run_search:
                 print(f"▶  [1/3] SEARCH (Executed)")
                 _update_run("search")
-                rc1 = _run_script("sentinel_search.py")
+                search_args = ["--dry-run"] if args.dry_run else []
+                rc1 = _run_script("sentinel_search.py", search_args)
             elif not is_daemon:
                 print(f"▶  [1/3] SEARCH (Skipped - Interval {s_interval}m not reached)")
 

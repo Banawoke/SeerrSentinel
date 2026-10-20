@@ -24,6 +24,7 @@ import sys
 import time
 import base64
 import subprocess
+from datetime import datetime, timezone, timedelta
 import unittest
 from unittest.mock import patch, MagicMock
 import requests
@@ -32,7 +33,7 @@ from dotenv import load_dotenv
 # Add parent directory to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from sentinel_cleaner import clean_stuck_downloads
+from sentinel_search import clean_stuck_downloads
 
 # Load environment
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
@@ -45,8 +46,8 @@ SONARR_API_KEY = os.environ.get("SONARR_API_KEY")
 class TestStaleQueueImportCleanup(unittest.TestCase):
     """Unit tests for stale queue item cleanup logic."""
 
-    @patch("sentinel_cleaner.requests.delete")
-    @patch("sentinel_cleaner.requests.get")
+    @patch("sentinel_search.requests.delete")
+    @patch("sentinel_search.requests.get")
     def test_already_imported_item_cleared_without_blocklist(self, mock_get, mock_delete):
         """Verify that queue items whose media hasFile=True are cleared WITHOUT blocklisting."""
         mock_queue_resp = MagicMock()
@@ -97,6 +98,162 @@ class TestStaleQueueImportCleanup(unittest.TestCase):
         
         self.assertEqual(params.get("removeFromClient"), "true")
         self.assertEqual(params.get("blocklist"), "false", "Item already in library MUST NOT be blocklisted!")
+
+    @patch("sentinel_search.requests.delete")
+    @patch("sentinel_search.requests.get")
+    def test_stuck_low_progress_after_timeout_is_blocklisted(self, mock_get, mock_delete):
+        """Verify that a download with <= 5% progress exceeding STUCK_DOWNLOAD_MINUTES is removed and blocklisted."""
+        mock_queue_resp = MagicMock()
+        mock_queue_resp.status_code = 200
+        added_time = (datetime.now(timezone.utc) - timedelta(minutes=25)).isoformat()
+        mock_queue_resp.json.return_value = {
+            "records": [
+                {
+                    "id": 102,
+                    "movieId": 42,
+                    "title": "Stuck.Movie.2026.1080p",
+                    "added": added_time,
+                    "size": 1000000000,
+                    "sizeleft": 990000000,  # 1% progress
+                    "status": "downloading",
+                    "trackedDownloadState": "downloading",
+                    "statusMessages": []
+                }
+            ]
+        }
+        mock_movie_resp = MagicMock(status_code=200)
+        mock_movie_resp.json.return_value = {"id": 42, "hasFile": False}
+
+        def get_side_effect(url, **kwargs):
+            if "/api/v3/queue" in url:
+                return mock_queue_resp
+            elif "/api/v3/movie" in url:
+                return mock_movie_resp
+            return MagicMock(status_code=404)
+
+        mock_get.side_effect = get_side_effect
+        mock_delete.return_value = MagicMock(status_code=200)
+
+        clean_stuck_downloads("test_key", "http://test-radarr:7878", "Radarr", dry_run=False)
+
+        mock_delete.assert_called_once()
+        params = mock_delete.call_args.kwargs.get("params", {})
+        self.assertEqual(params.get("removeFromClient"), "true")
+        self.assertEqual(params.get("blocklist"), "true", "Stuck download must be blocklisted!")
+
+    @patch("sentinel_search.requests.delete")
+    @patch("sentinel_search.requests.get")
+    def test_recent_download_not_cleaned(self, mock_get, mock_delete):
+        """Verify that a download added recently (e.g. 3 minutes ago) is kept even with 0% progress."""
+        mock_queue_resp = MagicMock()
+        mock_queue_resp.status_code = 200
+        added_time = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat()
+        mock_queue_resp.json.return_value = {
+            "records": [
+                {
+                    "id": 103,
+                    "movieId": 43,
+                    "title": "Starting.Movie.2026.1080p",
+                    "added": added_time,
+                    "size": 1000000000,
+                    "sizeleft": 1000000000,  # 0% progress
+                    "status": "downloading",
+                    "trackedDownloadState": "downloading",
+                    "statusMessages": []
+                }
+            ]
+        }
+        mock_movie_resp = MagicMock(status_code=200)
+        mock_movie_resp.json.return_value = {"id": 43, "hasFile": False}
+
+        def get_side_effect(url, **kwargs):
+            if "/api/v3/queue" in url:
+                return mock_queue_resp
+            elif "/api/v3/movie" in url:
+                return mock_movie_resp
+            return MagicMock(status_code=404)
+
+        mock_get.side_effect = get_side_effect
+
+        clean_stuck_downloads("test_key", "http://test-radarr:7878", "Radarr", dry_run=False)
+        mock_delete.assert_not_called()
+
+    @patch("sentinel_search.requests.delete")
+    @patch("sentinel_search.requests.get")
+    def test_dry_run_does_not_delete(self, mock_get, mock_delete):
+        """Verify that dry_run=True does not invoke delete API."""
+        mock_queue_resp = MagicMock()
+        mock_queue_resp.status_code = 200
+        added_time = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+        mock_queue_resp.json.return_value = {
+            "records": [
+                {
+                    "id": 104,
+                    "movieId": 44,
+                    "title": "DryRun.Movie.2026",
+                    "added": added_time,
+                    "size": 1000000000,
+                    "sizeleft": 1000000000,
+                    "status": "downloading",
+                    "statusMessages": []
+                }
+            ]
+        }
+        mock_movie_resp = MagicMock(status_code=200)
+        mock_movie_resp.json.return_value = {"id": 44, "hasFile": False}
+
+        def get_side_effect(url, **kwargs):
+            if "/api/v3/queue" in url:
+                return mock_queue_resp
+            elif "/api/v3/movie" in url:
+                return mock_movie_resp
+            return MagicMock(status_code=404)
+
+        mock_get.side_effect = get_side_effect
+
+        clean_stuck_downloads("test_key", "http://test-radarr:7878", "Radarr", dry_run=True)
+        mock_delete.assert_not_called()
+
+    @patch("sentinel_search.requests.delete")
+    @patch("sentinel_search.requests.get")
+    def test_exceeding_max_download_hours_is_blocklisted(self, mock_get, mock_delete):
+        """Verify that a download older than MAX_DOWNLOAD_HOURS (e.g. 4.5 hours) is removed and blocklisted even with > 5% progress."""
+        mock_queue_resp = MagicMock()
+        mock_queue_resp.status_code = 200
+        added_time = (datetime.now(timezone.utc) - timedelta(hours=4, minutes=30)).isoformat()
+        mock_queue_resp.json.return_value = {
+            "records": [
+                {
+                    "id": 105,
+                    "movieId": 45,
+                    "title": "TooLong.Movie.2026",
+                    "added": added_time,
+                    "size": 1000000000,
+                    "sizeleft": 500000000,  # 50% progress
+                    "status": "downloading",
+                    "statusMessages": []
+                }
+            ]
+        }
+        mock_movie_resp = MagicMock(status_code=200)
+        mock_movie_resp.json.return_value = {"id": 45, "hasFile": False}
+
+        def get_side_effect(url, **kwargs):
+            if "/api/v3/queue" in url:
+                return mock_queue_resp
+            elif "/api/v3/movie" in url:
+                return mock_movie_resp
+            return MagicMock(status_code=404)
+
+        mock_get.side_effect = get_side_effect
+        mock_delete.return_value = MagicMock(status_code=200)
+
+        clean_stuck_downloads("test_key", "http://test-radarr:7878", "Radarr", dry_run=False)
+
+        mock_delete.assert_called_once()
+        params = mock_delete.call_args.kwargs.get("params", {})
+        self.assertEqual(params.get("removeFromClient"), "true")
+        self.assertEqual(params.get("blocklist"), "true", "Exceeding MAX_DOWNLOAD_HOURS must be blocklisted!")
 
 
 def inject_import_error_into_sonarr():

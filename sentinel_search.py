@@ -9,6 +9,7 @@ Can be run directly or via:
 import os
 import sys
 import json
+import argparse
 import requests
 from datetime import datetime, timedelta, timezone
 
@@ -30,6 +31,9 @@ HISTORY_FILE = "/tmp/force_search_history.json"
 COOLDOWN_REQUEST_MINUTES = 15
 COOLDOWN_DOWNLOAD_MINUTES = 10
 
+# Timeout / stuck download thresholds - Overridable via .env
+STUCK_DOWNLOAD_MINUTES = float(os.environ.get("STUCK_DOWNLOAD_MINUTES", "10.0"))
+MAX_DOWNLOAD_HOURS = float(os.environ.get("MAX_DOWNLOAD_HOURS", "4.0"))
 
 # Cycle Configuration (Quotas per content) - Overridable via .env
 MOVIE_CYCLE_HOURS = int(os.environ.get("MOVIE_CYCLE_HOURS", "12"))
@@ -515,6 +519,199 @@ def check_active_commands(base_url, api_key, command_names):
         
     return False  # Not busy
 
+def parse_iso_datetime(input_str):
+    if not input_str:
+        return None
+    try:
+        normalized = input_str.replace("Z", "+00:00")
+        return datetime.fromisoformat(normalized)
+    except ValueError:
+        try:
+            return datetime.fromisoformat(input_str)
+        except ValueError:
+            return None
+
+
+def clean_stuck_downloads(api_key, base_url, app_name, dry_run=False):
+    headers = {"X-Api-Key": api_key}
+    url = f"{base_url}/api/v3/queue?pageSize=200&includeUnknownSeriesItems=true&includeUnknownMovieItems=true"
+    try:
+        response = requests.get(url, headers=headers)
+        response.raise_for_status()
+        data = response.json()
+        records = data.get("records", [])
+    except Exception as e:
+        print(f"Error fetching queue for stuck downloads in {app_name}: {e}")
+        return
+
+    stuck_records = []
+    now = datetime.now(timezone.utc)
+
+    # Pre-fetch library state (hasFile) for items in queue to avoid blocklisting already-imported media
+    episodes_has_file = {}
+    movies_has_file = {}
+
+    download_episodes = {}
+    if app_name.lower() == "sonarr":
+        series_ids = set(r.get("seriesId") for r in records if r.get("seriesId"))
+        for s_id in series_ids:
+            try:
+                ep_resp = requests.get(f"{base_url}/api/v3/episode?seriesId={s_id}", headers=headers, timeout=10)
+                if ep_resp.status_code == 200:
+                    for ep in ep_resp.json():
+                        episodes_has_file[ep["id"]] = ep.get("hasFile", False)
+            except Exception:
+                pass
+        for r in records:
+            d_id = r.get("downloadId")
+            ep_ids = r.get("episodeIds", [])
+            if not ep_ids and "episodeId" in r:
+                ep_ids = [r["episodeId"]]
+            if d_id:
+                download_episodes.setdefault(d_id, []).extend(ep_ids)
+    elif app_name.lower() == "radarr":
+        movie_ids = set(r.get("movieId") for r in records if r.get("movieId"))
+        for m_id in movie_ids:
+            try:
+                m_resp = requests.get(f"{base_url}/api/v3/movie/{m_id}", headers=headers, timeout=10)
+                if m_resp.status_code == 200:
+                    movies_has_file[m_id] = m_resp.json().get("hasFile", False)
+            except Exception:
+                pass
+
+    print(f"\nEvaluating downloads in {app_name}...")
+    for r in records:
+        size = r.get("size", 0)
+        sizeleft = r.get("sizeleft", 0)
+        title = r.get("title", "Unknown")
+
+        if size > 0:
+            progress = 1.0 - (sizeleft / float(size))
+        else:
+            progress = 0.0
+
+        added_str = r.get("added")
+        added_dt = parse_iso_datetime(added_str)
+        if added_dt and added_dt.tzinfo is None:
+            added_dt = added_dt.replace(tzinfo=timezone.utc)
+
+        age_hours = (now - added_dt).total_seconds() / 3600.0 if added_dt else 0.0
+        age_minutes = (now - added_dt).total_seconds() / 60.0 if added_dt else 0.0
+
+        # Extract ep_ids once for both already_imported and status checks
+        ep_ids = r.get("episodeIds", [])
+        if not ep_ids and "episodeId" in r:
+            ep_ids = [r["episodeId"]]
+
+        # Check if media is ALREADY in the library (hasFile=True)
+        # Note: Actively downloading items (status == "downloading" and progress < 0.99)
+        # must NEVER be cleared as stale, since they may be upgrades or season packs.
+        already_imported = False
+        is_actively_downloading = (r.get("status") == "downloading" and progress < 0.99)
+
+        if not is_actively_downloading:
+            if app_name.lower() == "sonarr":
+                d_id = r.get("downloadId")
+                all_torrent_eps = download_episodes.get(d_id, ep_ids) if d_id else ep_ids
+                if all_torrent_eps and all(episodes_has_file.get(eid, False) for eid in all_torrent_eps):
+                    already_imported = True
+            elif app_name.lower() == "radarr":
+                m_id = r.get("movieId")
+                if m_id and movies_has_file.get(m_id, False):
+                    already_imported = True
+
+        reason = None
+        should_blocklist = True
+
+        if already_imported:
+            reason = f"Media is already imported in {app_name} library (hasFile=True). Clearing stale queue entry."
+            should_blocklist = False
+        else:
+            tracked_state = r.get("trackedDownloadState", "")
+            tracked_status = r.get("trackedDownloadStatus", "")
+            status_msgs = []
+            for m in r.get("statusMessages", []):
+                if isinstance(m, dict):
+                    if "title" in m:
+                        status_msgs.append(str(m["title"]))
+                    for msg in m.get("messages", []):
+                        status_msgs.append(str(msg))
+                elif isinstance(m, str):
+                    status_msgs.append(m)
+
+            msg_text = " ".join(status_msgs).lower()
+
+            # Hard failures (e.g. no video files found / sample) - immediate action
+            hard_import_failure = any(k in msg_text for k in [
+                "no files eligible", "no files found", "no video", "sample", "failed to import", "missing from"
+            ])
+
+            # Soft warnings / ambiguities (e.g. title mismatch, multiple movies found) - subject to grace period
+            is_import_warning = (
+                tracked_state in ("importBlocked", "importFailed")
+                or (tracked_status == "warning" and (progress >= 0.99 or r.get("status") == "completed"))
+                or any(k in msg_text for k in [
+                    "title mismatch", "not possible", "mismatch", "unknown series", "unknown movie", 
+                    "rejected", "unable to import", "found multiple", "multiple movies", "multiple series"
+                ])
+            )
+
+            if hard_import_failure:
+                reason = "Release contains no eligible video files or has a hard import failure."
+                should_blocklist = True
+            elif is_import_warning:
+                # Apply grace period of STUCK_DOWNLOAD_MINUTES before blocklisting warning releases.
+                # If added_dt is missing, treat as within grace period so manual additions are not instantly deleted.
+                if not added_dt or age_minutes < STUCK_DOWNLOAD_MINUTES:
+                    reason = None
+                else:
+                    reason = f"Release import warning or ambiguity persisted ({age_minutes:.1f}m >= {STUCK_DOWNLOAD_MINUTES}m limit)."
+                    should_blocklist = True
+            elif added_dt and progress <= 0.05 and age_minutes >= STUCK_DOWNLOAD_MINUTES:
+                reason = f"Progress is low ({progress*100:.2f}% <= 5%) after {age_minutes:.1f} minutes (limit: {STUCK_DOWNLOAD_MINUTES}m)."
+                should_blocklist = True
+            elif added_dt and age_hours >= MAX_DOWNLOAD_HOURS:
+                reason = f"Download taking too long ({age_hours:.1f}h >= {MAX_DOWNLOAD_HOURS}h), currently at {progress*100:.2f}%."
+                should_blocklist = True
+
+        if reason:
+            action_desc = "Mark for cleanup (no blocklist)" if not should_blocklist else "Mark for removal & blocklist"
+            print(f" {action_desc}: {title}")
+            print(f" Reason: {reason}")
+            stuck_records.append((r, reason, should_blocklist))
+        else:
+            print(f"Keep: {title} | Progress: {progress*100:.2f}% | Age: {age_minutes:.1f} minutes | Status: {r.get('status')}")
+
+    if not stuck_records:
+        return
+
+    print(f"\n--- Cleaning {len(stuck_records)} queue entries in {app_name} ---")
+    for r, reason, do_blocklist in stuck_records:
+        title = r.get("title", "Unknown")
+        record_id = r.get("id")
+        blocklist_str = "true" if do_blocklist else "false"
+
+        if not dry_run:
+            delete_url = f"{base_url}/api/v3/queue/{record_id}"
+            params = {"removeFromClient": "true", "blocklist": blocklist_str}
+            try:
+                delete_response = requests.delete(delete_url, headers=headers, params=params)
+                delete_response.raise_for_status()
+                status_act = "removed and blocklisted" if do_blocklist else "cleared from queue (already in library)"
+                print(f"  -> Successfully {status_act}: {title}")
+            except requests.exceptions.HTTPError as he:
+                if he.response is not None and he.response.status_code == 404:
+                    # Item was already removed as part of a batch/season pack removal
+                    pass
+                else:
+                    print(f"  -> Failed to remove {title}: {he}")
+            except Exception as e:
+                print(f"  -> Failed to remove {title}: {e}")
+        else:
+            status_act = "remove and blocklist" if do_blocklist else "clear from queue without blocklisting (already in library)"
+            print(f"  -> [DRY RUN] Would {status_act}: {title}")
+
+
 def check_queue(base_url, api_key):
     """
     Fetches the current queue from Sonarr or Radarr.
@@ -541,7 +738,7 @@ def check_queue(base_url, api_key):
 
 # --- Radarr Logic ---
 
-def process_radarr():
+def process_radarr(dry_run=False):
     if not RADARR_API_KEY or not RADARR_URL:
         print("Radarr configuration missing, skipping.")
         return False
@@ -629,6 +826,10 @@ def process_radarr():
     title = top.get("title")
     key = candidates[0]["key"]
 
+    if dry_run:
+        print(f"  [DRY RUN] Would trigger Radarr search for: {title}")
+        return False
+
     print(f"  Radarr → Triggering search for: {title}")
     
     try:
@@ -649,7 +850,7 @@ def process_radarr():
 
 # --- Sonarr Logic ---
 
-def process_sonarr(series_data=None):
+def process_sonarr(series_data=None, dry_run=False):
     if not SONARR_API_KEY or not SONARR_URL:
         print("Sonarr configuration missing, skipping.")
         return False
@@ -865,6 +1066,10 @@ def process_sonarr(series_data=None):
     
     # Execute Top Action
     top = actions[0]
+    if dry_run:
+        print(f"  [DRY RUN] Would trigger Sonarr {top['type']} for {top['print_title']} - Mode: {top.get('label', '')}")
+        return False
+
     try:
         cmd_url = f"{SONARR_URL}/api/v3/command"
         headers = {"X-Api-Key": SONARR_API_KEY, "Content-Type": "application/json"}
@@ -913,7 +1118,13 @@ if __name__ == "__main__":
         print("Use:  python3 seerr_sentinel.py search")
         sys.exit(1)
 
+    parser = argparse.ArgumentParser(description="SeerrSentinel Search")
+    parser.add_argument("--dry-run", action="store_true", help="Dry run mode (preview stuck download cleaning and search candidates)")
+    args, _ = parser.parse_known_args()
+
     print(f"--- SeerrSentinel Search Run: {datetime.now()} ---")
+    if args.dry_run:
+        print("--- RUNNING IN DRY RUN MODE (No changes or searches will be triggered) ---")
     
     # Global Lock Check
     radarr_busy = check_active_commands(RADARR_URL, RADARR_API_KEY, ["MoviesSearch"])
@@ -923,12 +1134,19 @@ if __name__ == "__main__":
         print("Global Lock: One or more services are busy performing a search. Aborting run.")
         sys.exit(0)
 
+    # Clean stuck downloads in Radarr & Sonarr before evaluating missing content
+    print("--- Cleaning Stuck Downloads ---")
+    if RADARR_API_KEY and RADARR_URL:
+        clean_stuck_downloads(RADARR_API_KEY, RADARR_URL, "Radarr", dry_run=args.dry_run)
+    if SONARR_API_KEY and SONARR_URL:
+        clean_stuck_downloads(SONARR_API_KEY, SONARR_URL, "Sonarr", dry_run=args.dry_run)
+
     s_data = get_sonarr_series_data()
     list_missing_content(s_data)
     
     # Run BOTH Radarr and Sonarr actions if they have candidates.
-    radarr_acted = process_radarr()
+    radarr_acted = process_radarr(dry_run=args.dry_run)
     if radarr_acted:
         print("Action taken by Radarr. Continuing to Sonarr...")
     
-    process_sonarr(s_data)
+    process_sonarr(s_data, dry_run=args.dry_run)

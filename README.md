@@ -45,8 +45,8 @@ services:
       # - KEEP_REQUESTS_OLDER_THAN_DAYS=14
       # - DELETE_NOT_MANAGED_JELLYSEERR=true
       # - PARTIAL_CLEANUP_ENABLED=true
-      # - STUCK_DOWNLOAD_MINUTES=20.0
-      # - MAX_DOWNLOAD_HOURS=6.0
+      # - STUCK_DOWNLOAD_MINUTES=10.0
+      # - MAX_DOWNLOAD_HOURS=4.0
       # - DAEMON_INTERVAL_SECONDS=60
       # - SEARCH_INTERVAL_MINUTES=15
       # - IMPORT_INTERVAL_MINUTES=30
@@ -177,8 +177,8 @@ python3 seerr_sentinel.py import --sonarr --force-id 42
 | `KEEP_REQUESTS_OLDER_THAN_DAYS` | optional | Keep Seerr requests older than N days (default: `14`) |
 | `DELETE_NOT_MANAGED_JELLYSEERR` | optional | Allow cleaner to delete media not tracked by Jellyseerr (default: `true`) |
 | `PARTIAL_CLEANUP_ENABLED` | optional | Enable partial series cleanup for fully aired seasons (default: `true`) |
-| `STUCK_DOWNLOAD_MINUTES` | optional | Minutes to wait before removing a download with <= 5% progress (default: `20.0`) |
-| `MAX_DOWNLOAD_HOURS` | optional | Maximum hours before a download is removed regardless of progress (default: `6.0`) |
+| `STUCK_DOWNLOAD_MINUTES` | optional | Minutes to wait before removing a download with <= 5% progress (default: `10.0`) |
+| `MAX_DOWNLOAD_HOURS` | optional | Maximum hours before a download is removed regardless of progress (default: `4.0`) |
 | `DAEMON_INTERVAL_SECONDS` | optional | How often the background daemon checks the timers (default: `60`) |
 | `SEARCH_INTERVAL_MINUTES` | optional | How frequently the search module runs (default: `15`) |
 | `IMPORT_INTERVAL_MINUTES` | optional | How frequently the import module runs (default: `30`) |
@@ -202,13 +202,16 @@ When running the `all` command (or the `daemon` mode), the script manages its ow
 ### `sentinel_search` logic
 
 1. Checks for active commands (global lock)
-2. Looks for missing Radarr candidates → triggers `MoviesSearch`
-3. **Smart Pack vs. Episode Decision**:
+2. **Automated Queue Stuck Download Cleanup & Blocklisting**: Inspects Radarr and Sonarr queues before searching:
+   - For downloads lingering in the queue whose media is **already imported in the library** (`hasFile=True`), clears the stale queue entry without blocklisting (`blocklist=false`). Active in-progress downloads (`progress < 0.99`) are strictly preserved.
+   - For truly stuck downloads (<= 5% progress after `STUCK_DOWNLOAD_MINUTES` or > `MAX_DOWNLOAD_HOURS`) or unimportable/corrupt releases with missing files, automatically removes & blocklists them (`removeFromClient=true`, `blocklist=true`) so indexers can try other releases without waiting for the 4-hour cleaner cycle.
+3. Looks for missing Radarr candidates → triggers `MoviesSearch`
+4. **Smart Pack vs. Episode Decision**:
    - **Fully Aired / Completed Seasons**: Prioritizes a global **Pack Search** (`SeasonSearch`), even if some files already exist on disk. This ensures tracker compatibility when indexers only distribute complete season packs.
    - **Currently Airing Seasons**: Uses **Individual Search** (`EpisodeSearch`) episode by episode to grab new releases as they air weekly.
    - **Fallback**: If a Pack Search previously failed, falls back to targeted individual episode searches.
-4. **Standard Search Triggers**: Triggers standard `SeasonSearch` or `EpisodeSearch` commands on Sonarr
-5. Per-cycle quota (12h) to avoid flooding indexers
+5. **Standard Search Triggers**: Triggers standard `SeasonSearch` or `EpisodeSearch` commands on Sonarr
+6. Per-cycle quota (12h) to avoid flooding indexers
 
 > [!TIP]
 > **Sonarr Quality Profile Recommendation (`Upgrades Allowed`)**:
@@ -224,9 +227,7 @@ When running the `all` command (or the `daemon` mode), the script manages its ow
 6. **Declines** the Jellyseerr request and sends a notification to the requester (via configured notification agents)
 7. The declined request stays visible in Jellyseerr — the user can re-request with one click
 8. Keeps Seerr requests older than `KEEP_REQUESTS_OLDER_THAN_DAYS` days (no decline sent for those)
-9. **Smart Queue Cleanup**: For downloads lingering in the queue whose media is **already imported in the library** (`hasFile=True`), clears the stale queue entry without blocklisting (`blocklist=false`). Active in-progress downloads (`progress < 0.99`) are strictly preserved.
-10. **Automated Queue Blocklisting**: For truly stuck downloads (<= 5% progress after `STUCK_DOWNLOAD_MINUTES` or > `MAX_DOWNLOAD_HOURS`) or unimportable/corrupt releases with missing files, automatically removes & blocklists them (`removeFromClient=true`, `blocklist=true`) so indexers can try other releases
-11. **Partial Series Cleanup**: Detects series with partially missing episodes in fully aired seasons (`PARTIAL_CLEANUP_ENABLED`) — ideal when external scripts delete watched episodes one by one. Removes remaining incomplete season files from disk (`remove_seasons`) and unmonitors them while preserving other complete seasons and future announced seasons.
+9. **Partial Series Cleanup**: Detects series with partially missing episodes in fully aired seasons (`PARTIAL_CLEANUP_ENABLED`) — ideal when external scripts delete watched episodes one by one. Removes remaining incomplete season files from disk (`remove_seasons`) and unmonitors them while preserving other complete seasons and future announced seasons.
 
 ### `sentinel_import` logic
 
