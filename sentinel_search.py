@@ -484,52 +484,76 @@ def list_missing_content(series_data=None):
              print(f"[Sonarr] Error fetching summary: {e}")
     print("-------------------------------\n")
 
-def check_active_commands(base_url, api_key, command_names):
-    """
-    Checks if any of the specified commands are actively running (started < 10 mins ago
-    AND not yet completed/failed).
-    """
-    try:
-        url = f"{base_url}/api/v3/command"
-        resp = requests.get(url, headers={"X-Api-Key": api_key})
-        resp.raise_for_status()
-        commands = resp.json()
-        
-        now = datetime.now(timezone.utc)
-        # Terminal statuses — these are done, don't block
-        DONE_STATUSES = {"completed", "failed", "aborted", "cancelled"}
-        
-        for cmd in commands:
-            if cmd.get("name") not in command_names:
-                continue
-            status = cmd.get("status", "unknown").lower()
-            if status in DONE_STATUSES:
-                continue  # Search finished, not a lock
-            started_str = cmd.get("started")
-            if started_str:
-                try:
-                    started_dt = datetime.fromisoformat(started_str.replace("Z", "+00:00"))
-                    if (now - started_dt) < timedelta(minutes=COOLDOWN_DOWNLOAD_MINUTES):
-                        print(f"  [LOCK] Active {cmd['name']} detected (Status: {status}, Started: {started_str}).")
-                        return True  # Busy
-                except ValueError:
-                    pass
-    except Exception as e:
-        print(f"Error checking active commands: {e}")
-        
-    return False  # Not busy
-
 def parse_iso_datetime(input_str):
     if not input_str:
         return None
     try:
         normalized = input_str.replace("Z", "+00:00")
-        return datetime.fromisoformat(normalized)
+        dt = datetime.fromisoformat(normalized)
     except ValueError:
         try:
-            return datetime.fromisoformat(input_str)
+            dt = datetime.fromisoformat(input_str)
         except ValueError:
             return None
+    if dt and dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def check_active_commands(base_url, api_key, command_names, cooldown_minutes=COOLDOWN_REQUEST_MINUTES, app_name=None):
+    """
+    Checks if any of the specified commands are:
+    1. Actively running or queued (status not in DONE_STATUSES).
+    2. Recently completed within the cooldown grace period (cooldown_minutes).
+    """
+    if not base_url or not api_key:
+        return False
+
+    tag = f"[{app_name}] " if app_name else ""
+    try:
+        url = f"{base_url}/api/v3/command"
+        resp = requests.get(url, headers={"X-Api-Key": api_key}, timeout=10)
+        resp.raise_for_status()
+        commands = resp.json()
+        
+        now = datetime.now(timezone.utc)
+        # Terminal statuses — finished commands
+        DONE_STATUSES = {"completed", "failed", "aborted", "cancelled"}
+        
+        for cmd in commands:
+            cmd_name = cmd.get("name")
+            if cmd_name not in command_names:
+                continue
+            
+            status = cmd.get("status", "unknown").lower()
+            cmd_id = cmd.get("id", "unknown")
+
+            # Case 1: Command is actively running or queued
+            if status not in DONE_STATUSES:
+                # Sanity check: ignore stale commands older than 6 hours
+                ref_str = cmd.get("started") or cmd.get("stateChangeTime") or cmd.get("queued")
+                if ref_str:
+                    ref_dt = parse_iso_datetime(ref_str)
+                    if ref_dt and (now - ref_dt) > timedelta(hours=6):
+                        continue
+                print(f"  {tag}[LOCK] Active {cmd_name} detected (Status: {status}, ID: {cmd_id}).")
+                return True
+
+            # Case 2: Command finished — enforce post-search cooldown grace period
+            ended_str = cmd.get("ended") or cmd.get("stateChangeTime")
+            if ended_str:
+                ended_dt = parse_iso_datetime(ended_str)
+                if ended_dt:
+                    time_since_ended = now - ended_dt
+                    if -timedelta(minutes=5) <= time_since_ended < timedelta(minutes=cooldown_minutes):
+                        mins_ago = max(0, int(time_since_ended.total_seconds() // 60))
+                        print(f"  {tag}[COOLDOWN] Recent {cmd_name} finished {mins_ago}m ago (Cooldown: {cooldown_minutes}m, Status: {status}, ID: {cmd_id}).")
+                        return True
+
+    except Exception as e:
+        print(f"  {tag}Error checking active commands: {e}")
+        
+    return False  # Not busy
 
 
 def clean_stuck_downloads(api_key, base_url, app_name, dry_run=False):
@@ -1127,11 +1151,21 @@ if __name__ == "__main__":
         print("--- RUNNING IN DRY RUN MODE (No changes or searches will be triggered) ---")
     
     # Global Lock Check
-    radarr_busy = check_active_commands(RADARR_URL, RADARR_API_KEY, ["MoviesSearch"])
-    sonarr_busy = check_active_commands(SONARR_URL, SONARR_API_KEY, ["SeasonSearch", "EpisodeSearch"])
+    radarr_busy = check_active_commands(
+        RADARR_URL,
+        RADARR_API_KEY,
+        ["MoviesSearch", "MissingMoviesSearch"],
+        app_name="Radarr"
+    )
+    sonarr_busy = check_active_commands(
+        SONARR_URL,
+        SONARR_API_KEY,
+        ["SeasonSearch", "EpisodeSearch", "MissingEpisodeSearch", "SeriesSearch"],
+        app_name="Sonarr"
+    )
     
     if radarr_busy or sonarr_busy:
-        print("Global Lock: One or more services are busy performing a search. Aborting run.")
+        print("Global Lock: One or more services are busy performing a search or within cooldown. Aborting run.")
         sys.exit(0)
 
     # Clean stuck downloads in Radarr & Sonarr before evaluating missing content
