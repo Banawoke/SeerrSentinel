@@ -28,8 +28,7 @@ RADARR_URL = _cfg["RADARR_URL"]
 SONARR_API_KEY = _cfg["SONARR_API_KEY"]
 SONARR_URL = _cfg["SONARR_URL"]
 HISTORY_FILE = "/tmp/force_search_history.json"
-COOLDOWN_REQUEST_MINUTES = 15
-COOLDOWN_DOWNLOAD_MINUTES = 10
+COOLDOWN_REQUEST_MINUTES = int(os.environ.get("COOLDOWN_REQUEST_MINUTES", "15"))
 
 # Timeout / stuck download thresholds - Overridable via .env
 STUCK_DOWNLOAD_MINUTES = float(os.environ.get("STUCK_DOWNLOAD_MINUTES", "10.0"))
@@ -58,6 +57,35 @@ def load_history():
 def save_history(history):
     with open(HISTORY_FILE, "w") as f:
         json.dump(history, f, indent=4)
+
+def parse_iso_datetime(input_str):
+    if not input_str:
+        return None
+    try:
+        normalized = input_str.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        try:
+            dt = datetime.fromisoformat(input_str)
+        except ValueError:
+            return None
+    if dt and dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+def format_local_datetime(dt_or_str):
+    if not dt_or_str:
+        return "N/A"
+    try:
+        if isinstance(dt_or_str, str):
+            dt = parse_iso_datetime(dt_or_str)
+        else:
+            dt = dt_or_str
+        if dt:
+            return dt.astimezone().strftime('%Y-%m-%d %H:%M:%S')
+    except Exception:
+        pass
+    return str(dt_or_str)[:19]
 
 def is_cooled_down(last_search_iso):
     if not last_search_iso:
@@ -197,7 +225,7 @@ def mark_failed_if_previous_search(key, title=None):
         if title and "title" not in entry:
             entry["title"] = title
         save_history(history)
-        print(f"  [FAIL] Previous search on {last_search[:19]} found nothing for '{title or key}' → fail_count now {entry['fail_count']}")
+        print(f"  [FAIL] Previous search on {format_local_datetime(last_search)} found nothing for '{title or key}' → fail_count now {entry['fail_count']}")
 
 
 def get_fail_count(key):
@@ -484,22 +512,6 @@ def list_missing_content(series_data=None):
              print(f"[Sonarr] Error fetching summary: {e}")
     print("-------------------------------\n")
 
-def parse_iso_datetime(input_str):
-    if not input_str:
-        return None
-    try:
-        normalized = input_str.replace("Z", "+00:00")
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        try:
-            dt = datetime.fromisoformat(input_str)
-        except ValueError:
-            return None
-    if dt and dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
-
-
 def check_active_commands(base_url, api_key, command_names, cooldown_minutes=COOLDOWN_REQUEST_MINUTES, app_name=None):
     """
     Checks if any of the specified commands are:
@@ -532,11 +544,13 @@ def check_active_commands(base_url, api_key, command_names, cooldown_minutes=COO
             if status not in DONE_STATUSES:
                 # Sanity check: ignore stale commands older than 6 hours
                 ref_str = cmd.get("started") or cmd.get("stateChangeTime") or cmd.get("queued")
+                ref_dt = None
                 if ref_str:
                     ref_dt = parse_iso_datetime(ref_str)
                     if ref_dt and (now - ref_dt) > timedelta(hours=6):
                         continue
-                print(f"  {tag}[LOCK] Active {cmd_name} detected (Status: {status}, ID: {cmd_id}).")
+                time_str = f", Started: {format_local_datetime(ref_dt)}" if ref_dt else ""
+                print(f"  {tag}[LOCK] Active {cmd_name} detected (Status: {status}{time_str}, ID: {cmd_id}).")
                 return True
 
             # Case 2: Command finished — enforce post-search cooldown grace period
@@ -547,7 +561,8 @@ def check_active_commands(base_url, api_key, command_names, cooldown_minutes=COO
                     time_since_ended = now - ended_dt
                     if -timedelta(minutes=5) <= time_since_ended < timedelta(minutes=cooldown_minutes):
                         mins_ago = max(0, int(time_since_ended.total_seconds() // 60))
-                        print(f"  {tag}[COOLDOWN] Recent {cmd_name} finished {mins_ago}m ago (Cooldown: {cooldown_minutes}m, Status: {status}, ID: {cmd_id}).")
+                        ended_str_local = format_local_datetime(ended_dt)
+                        print(f"  {tag}[COOLDOWN] Recent {cmd_name} finished at {ended_str_local} ({mins_ago}m ago, Cooldown: {cooldown_minutes}m, Status: {status}, ID: {cmd_id}).")
                         return True
 
     except Exception as e:
@@ -909,14 +924,12 @@ def process_sonarr(series_data=None, dry_run=False):
             
         # Check if this specific episode is in queue
         if ep.get("id") in queued_ids:
-            # print(f"Skipping Sonarr Episode {ep.get('id')}: Already in queue.")
             continue
             
         s_id = ep.get("seriesId")
         
         # Check History for intentional deletion
         if is_episode_deleted_in_history(s_id, ep.get("id")):
-            # print(f"Skipping Sonarr Episode {ep.get('id')}: Episode file was previously deleted.")
             continue
             
         s_num = ep.get("seasonNumber")
@@ -1146,7 +1159,7 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true", help="Dry run mode (preview stuck download cleaning and search candidates)")
     args, _ = parser.parse_known_args()
 
-    print(f"--- SeerrSentinel Search Run: {datetime.now()} ---")
+    print(f"--- SeerrSentinel Search Run: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ---")
     if args.dry_run:
         print("--- RUNNING IN DRY RUN MODE (No changes or searches will be triggered) ---")
     

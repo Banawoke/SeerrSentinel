@@ -51,6 +51,7 @@ services:
       # - SEARCH_INTERVAL_MINUTES=15
       # - IMPORT_INTERVAL_MINUTES=30
       # - CLEAN_INTERVAL_MINUTES=240
+      # - COOLDOWN_REQUEST_MINUTES=15
       # - MOVIE_CYCLE_HOURS=12
       # - MOVIE_MAX_SEARCHES=2
       # - SEASON_CYCLE_HOURS=12
@@ -183,6 +184,7 @@ python3 seerr_sentinel.py import --sonarr --force-id 42
 | `SEARCH_INTERVAL_MINUTES` | optional | How frequently the search module runs (default: `15`) |
 | `IMPORT_INTERVAL_MINUTES` | optional | How frequently the import module runs (default: `30`) |
 | `CLEAN_INTERVAL_MINUTES` | optional | How frequently the clean module runs (default: `240`) |
+| `COOLDOWN_REQUEST_MINUTES` | optional | Post-search cooldown / grace period in minutes before allowing a new search (default: `15`) |
 | `MOVIE_CYCLE_HOURS` | optional | Duration of search cycle for movies (default: `12`) |
 | `MOVIE_MAX_SEARCHES` | optional | Max searches per cycle for a movie (default: `2`) |
 | `SEASON_CYCLE_HOURS` | optional | Duration of search cycle for seasons (default: `12`) |
@@ -201,7 +203,7 @@ When running the `all` command (or the `daemon` mode), the script manages its ow
 
 ### `sentinel_search` logic
 
-1. Checks for active commands (global lock)
+1. **Global Lock & Search Cooldown**: Checks if Sonarr or Radarr is actively performing a search (`SeasonSearch`, `EpisodeSearch`, `MissingEpisodeSearch`, `SeriesSearch`, `MoviesSearch`, `MissingMoviesSearch`) or is within the post-search cooldown grace period (`COOLDOWN_REQUEST_MINUTES`, default: `15` min). Aborts the run if busy to avoid concurrent queries or indexer flood.
 2. **Automated Queue Stuck Download Cleanup & Blocklisting**: Inspects Radarr and Sonarr queues before searching:
    - For downloads lingering in the queue whose media is **already imported in the library** (`hasFile=True`), clears the stale queue entry without blocklisting (`blocklist=false`). Active in-progress downloads (`progress < 0.99`) are strictly preserved.
    - For truly stuck downloads (<= 5% progress after `STUCK_DOWNLOAD_MINUTES` or > `MAX_DOWNLOAD_HOURS`) or unimportable/corrupt releases with missing files, automatically removes & blocklists them (`removeFromClient=true`, `blocklist=true`) so indexers can try other releases without waiting for the 4-hour cleaner cycle.
