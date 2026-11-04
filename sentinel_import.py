@@ -37,6 +37,8 @@ SONARR_VARS = {
 }
 
 class MediaImporter:
+    LIBRARY_DIR_NAMES = {'films', 'séries', 'series', 'movies', 'tvshows', 'tv', 'dataset', '.old'}
+
     def __init__(self):
         self.downloads_path = _cfg["DOWNLOADS_PATH"]
         self.tmdb_key = _cfg["TMDB_API_KEY"]
@@ -71,14 +73,57 @@ class MediaImporter:
         if not title_tokens or not file_tokens:
             return False
 
+        # Guard: A title cannot match solely on a 4-digit year (e.g. ['2018'])
+        if len(title_tokens) == 1 and title_tokens[0].isdigit() and len(title_tokens[0]) == 4:
+            return False
+
         # All title tokens must appear as whole tokens in the filename
         matched = sum(1 for t in title_tokens if t in file_tokens)
         return matched == len(title_tokens)
+
+    def clean_candidate_titles(self, raw_titles, item_title, item_year=None):
+        """
+        Cleans and filters candidate titles to eliminate false positives
+        such as non-Latin titles, year-only tokens, or overly short strings.
+        """
+        orig_is_numeric = not any(c.isalpha() for c in (item_title or ""))
+        year_str = str(item_year) if item_year else ""
+
+        clean_titles = set()
+        for t in raw_titles:
+            if not t:
+                continue
+            # Strip trailing year notations like (2018), :2018, : 2018, - 2018
+            cleaned_t = re.sub(r'[:\-\(\[\s]+(19\d{2}|20\d{2})[\]\)]*$', '', t).strip()
+            target_title = cleaned_t if len(self.normalize(cleaned_t)) > 2 else t
+
+            # Check for Latin characters
+            has_latin = any('a' <= c.lower() <= 'z' for c in target_title)
+            if not has_latin and not orig_is_numeric:
+                continue
+
+            tokens = self.word_tokenize(target_title)
+            if not tokens:
+                continue
+
+            # Must not be solely the release year
+            if len(tokens) == 1 and tokens[0] == year_str and not orig_is_numeric:
+                continue
+
+            # Must not be solely numbers if original title has letters
+            if not orig_is_numeric and all(tok.isdigit() for tok in tokens):
+                continue
+
+            if len(self.normalize(target_title)) > 2:
+                clean_titles.add(target_title)
+
+        return clean_titles
 
     def get_tmdb_aliases(self, tmdb_id, media_type):
         """
         Fetch aliases from TMDB (alternative_titles + translations).
         media_type: 'tv' or 'movie'
+        Only retains titles containing at least one Latin character.
         """
         if not tmdb_id or not self.tmdb_key:
             return set()
@@ -88,6 +133,11 @@ class MediaImporter:
             return self.tmdb_cache[cache_key]
 
         aliases = set()
+        def _add_if_valid(t):
+            if t and isinstance(t, str):
+                if any('a' <= c.lower() <= 'z' for c in t):
+                    aliases.add(t)
+
         try:
             # 1. Alternative Titles
             url_alt = f"https://api.themoviedb.org/3/{media_type}/{tmdb_id}/alternative_titles?api_key={self.tmdb_key}"
@@ -99,7 +149,7 @@ class MediaImporter:
                     results = data.get("titles", []) # Movie uses 'titles'
                 
                 for item in results:
-                    if item.get("title"): aliases.add(item["title"])
+                    _add_if_valid(item.get("title"))
             
             # 2. Translations
             url_trans = f"https://api.themoviedb.org/3/{media_type}/{tmdb_id}/translations?api_key={self.tmdb_key}"
@@ -108,19 +158,18 @@ class MediaImporter:
                 data = resp.json()
                 for item in data.get("translations", []):
                     d = item.get("data", {})
-                    if d.get("name"): aliases.add(d["name"])
-                    if d.get("title"): aliases.add(d["title"])
+                    _add_if_valid(d.get("name"))
+                    _add_if_valid(d.get("title"))
             
             # 3. Base details 
             url_base = f"https://api.themoviedb.org/3/{media_type}/{tmdb_id}?api_key={self.tmdb_key}"
             resp = requests.get(url_base)
             if resp.status_code == 200:
                 data = resp.json()
-                if data.get("title"): aliases.add(data["title"])
-                if data.get("original_title"): aliases.add(data["original_title"])
-                if data.get("name"): aliases.add(data["name"])
-                if data.get("original_name"): aliases.add(data["original_name"])
-
+                _add_if_valid(data.get("title"))
+                _add_if_valid(data.get("original_title"))
+                _add_if_valid(data.get("name"))
+                _add_if_valid(data.get("original_name"))
 
         except Exception as e:
             print(f"  -> [WARN] Error fetching TMDB aliases for ID {tmdb_id}: {e}")
@@ -139,8 +188,9 @@ class MediaImporter:
         content = []
         if os.path.exists(self.downloads_path):
             for root, dirs, files in os.walk(self.downloads_path):
+                # Never descend into media library destination folders or non-download folders
+                dirs[:] = [d for d in dirs if d.lower() not in self.LIBRARY_DIR_NAMES and 'sample' not in d.lower()]
                 for d in dirs:
-                    if 'sample' in d.lower(): continue
                     content.append({
                         "path": os.path.join(root, d),
                         "name": d,
@@ -158,6 +208,58 @@ class MediaImporter:
                         "type": "file"
                     })
         return content
+
+    def _get_library_inodes(self):
+        """
+        Builds a set of inodes that currently exist in the media library folders
+        (films, séries) to prevent re-importing already organized media.
+        """
+        library_inodes = set()
+        for root_folder in self.LIBRARY_DIR_NAMES:
+            lib_path = os.path.join(self.downloads_path, root_folder)
+            if os.path.exists(lib_path):
+                for root, _, files in os.walk(lib_path):
+                    for f in files:
+                        if f.lower().endswith(('.mkv', '.mp4', '.avi')):
+                            try:
+                                library_inodes.add(os.stat(os.path.join(root, f)).st_ino)
+                            except OSError: pass
+        return library_inodes
+
+    def is_already_imported_in_library(self, source_path, library_inodes, dest_dir=None):
+        """
+        Checks if video files in source_path already have hardlinks in the media library
+        outside the destination folder (or if they are already imported).
+        """
+        if not library_inodes:
+            return False
+
+        dest_inodes = set()
+        if dest_dir and os.path.exists(dest_dir):
+            for root, _, files in os.walk(dest_dir):
+                for f in files:
+                    if f.lower().endswith(('.mkv', '.mp4', '.avi')):
+                        try:
+                            dest_inodes.add(os.stat(os.path.join(root, f)).st_ino)
+                        except OSError: pass
+
+        files_to_check = []
+        if os.path.isfile(source_path):
+            if source_path.lower().endswith(('.mkv', '.mp4', '.avi')):
+                files_to_check.append(source_path)
+        elif os.path.isdir(source_path):
+            for root, _, files in os.walk(source_path):
+                for f in files:
+                    if f.lower().endswith(('.mkv', '.mp4', '.avi')):
+                        files_to_check.append(os.path.join(root, f))
+
+        for fp in files_to_check:
+            try:
+                ino = os.stat(fp).st_ino
+                if ino in library_inodes and ino not in dest_inodes:
+                    return True
+            except OSError: pass
+        return False
 
     def check_inode_match(self, source_path, dest_dir):
         """Checks if files match by inode."""
@@ -467,6 +569,7 @@ class RadarrImporter(MediaImporter):
         disk_items = self.get_downloads_content()
         video_files = [i["path"] for i in disk_items if i["type"] == "file" and i["name"].lower().endswith(('.mkv', '.mp4', '.avi'))]
         downloads_inode_counts = self._build_downloads_inode_map()
+        library_inodes = self._get_library_inodes()
 
         # Fetch active downloads once (keyed by movieId) to block concurrent imports
         active_downloading = self.get_active_download_ids(self.url, self.api_key, "movieId")
@@ -487,22 +590,22 @@ class RadarrImporter(MediaImporter):
                 continue
 
             # Build Check List
-            titles = {m["title"], m.get("originalTitle"), m.get("cleanTitle")}
+            raw_titles = {m["title"], m.get("originalTitle"), m.get("cleanTitle")}
             
             # Remove year
             no_year = re.sub(r'\(\d{4}\)', '', m["title"]).strip()
-            if len(no_year) > 3: titles.add(no_year)
+            if len(no_year) > 3: raw_titles.add(no_year)
             
-            if ":" in m["title"]: titles.add(m["title"].split(":")[0].strip())
+            if ":" in m["title"]: raw_titles.add(m["title"].split(":")[0].strip())
 
             # TMDB
             tmdb_id = m.get("tmdbId")
             if tmdb_id:
                 aliases = self.get_tmdb_aliases(tmdb_id, 'movie')
-                titles.update(aliases)
+                raw_titles.update(aliases)
 
-            # Filter out very short titles that cause false positives
-            titles = {t for t in titles if t and len(self.normalize(t)) > 3}
+            # Clean and filter titles to avoid false positives (non-Latin, year-only, etc.)
+            titles = self.clean_candidate_titles(raw_titles, m.get("title"), m.get("year"))
 
             # Search
             match = None
@@ -544,6 +647,10 @@ class RadarrImporter(MediaImporter):
                 dest_path = m['path']
                 if self.check_inode_match(match['path'], dest_path):
                     print("  -> Already linked (Inode). Skipping.")
+                    continue
+
+                if self.is_already_imported_in_library(match['path'], library_inodes, dest_path):
+                    print("  -> [SKIP] File is already imported elsewhere in media library. False positive avoided.")
                     continue
 
                 if self._is_hardlinked_outside_downloads(match['path'], downloads_inode_counts):
@@ -850,6 +957,7 @@ class SonarrImporter(MediaImporter):
         disk_items = self.get_downloads_content()
         video_files = [i["path"] for i in disk_items if i["type"] == "file" and i["name"].lower().endswith(('.mkv', '.mp4', '.avi'))]
         downloads_inode_counts = self._build_downloads_inode_map()
+        library_inodes = self._get_library_inodes()
 
         # Fetch active downloads once (keyed by seriesId) to block concurrent imports
         active_downloading = self.get_active_download_ids(self.url, self.api_key, "seriesId")
@@ -868,22 +976,21 @@ class SonarrImporter(MediaImporter):
             # Series/Episode level checks are not robust enough here right now, 
             # and TMDB caused false negatives. Removed TMDB skip for Sonarr.
 
-            titles = {s["title"], s.get("cleanTitle")}
-            if ":" in s["title"]: titles.add(s["title"].split(":")[0].strip())
+            raw_titles = {s["title"], s.get("cleanTitle")}
+            if ":" in s["title"]: raw_titles.add(s["title"].split(":")[0].strip())
             no_year = re.sub(r'\(\d{4}\)', '', s["title"]).strip()
-            if len(no_year) > 3: titles.add(no_year)
+            if len(no_year) > 3: raw_titles.add(no_year)
 
             if 'alternateTitles' in s:
                 for alt in s['alternateTitles']: 
-                    if 'title' in alt: titles.add(alt['title'])
+                    if 'title' in alt: raw_titles.add(alt['title'])
 
             tmdb_id = s.get("tmdbId")
             if tmdb_id:
-                aliases = self.get_tmdb_aliases(tmdb_id, 'tv')
-                titles.update(aliases)
+                raw_titles.update(self.get_tmdb_aliases(tmdb_id, 'tv'))
             
-            # Filter out very short titles that cause false positives
-            titles = {t for t in titles if t and len(self.normalize(t)) > 3}
+            # Clean and filter titles to avoid false positives (non-Latin, year-only, etc.)
+            titles = self.clean_candidate_titles(raw_titles, s.get("title"), s.get("year"))
 
             matches = []
             for item in disk_items:
@@ -916,6 +1023,8 @@ class SonarrImporter(MediaImporter):
                     if self.check_inode_match(m['path'], dest_path):
                         already_linked = True
                         valid_matches.append(m)
+                    elif self.is_already_imported_in_library(m['path'], library_inodes, dest_path):
+                        print(f"  -> [SKIP] '{m['name']}' is already imported elsewhere in media library. False positive avoided.")
                     elif self._is_hardlinked_outside_downloads(m['path'], downloads_inode_counts):
                         print(f"  -> [SKIP] '{m['name']}' is already imported elsewhere (external hardlink). False positive avoided.")
                     else:
