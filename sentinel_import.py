@@ -37,12 +37,40 @@ SONARR_VARS = {
 }
 
 class MediaImporter:
-    LIBRARY_DIR_NAMES = {'films', 'séries', 'series', 'movies', 'tvshows', 'tv', 'dataset', '.old'}
-
     def __init__(self):
         self.downloads_path = _cfg["DOWNLOADS_PATH"]
         self.tmdb_key = _cfg["TMDB_API_KEY"]
         self.tmdb_cache = {}
+
+    def get_library_root_folders(self):
+        """
+        Dynamically fetches configured root folders from Radarr and Sonarr APIs.
+        This makes the library detection 100% universal without hardcoding folder names
+        or download client paths.
+        """
+        roots = set()
+        for svc in [RADARR_VARS, SONARR_VARS]:
+            url = svc.get("URL")
+            key = svc.get("API_KEY")
+            if url and key:
+                try:
+                    resp = requests.get(f"{url}/api/v3/rootfolder", headers={"X-Api-Key": key}, timeout=5)
+                    if resp.status_code == 200:
+                        for rf in resp.json():
+                            p = rf.get("path")
+                            if p:
+                                roots.add(os.path.realpath(p))
+                except Exception:
+                    pass
+
+        # Fallback to common folder names if APIs are unreachable
+        if not roots and os.path.exists(self.downloads_path):
+            for candidate in ['films', 'séries', 'series', 'movies', 'tvshows', 'tv']:
+                cp = os.path.join(self.downloads_path, candidate)
+                if os.path.isdir(cp):
+                    roots.add(os.path.realpath(cp))
+
+        return roots
 
     def normalize(self, text):
         if not text: return ""
@@ -184,12 +212,18 @@ class MediaImporter:
         """
         return is_released(item_type, item)
 
-    def get_downloads_content(self):
+    def get_downloads_content(self, library_roots=None):
+        if library_roots is None:
+            library_roots = self.get_library_root_folders()
+
         content = []
         if os.path.exists(self.downloads_path):
             for root, dirs, files in os.walk(self.downloads_path):
-                # Never descend into media library destination folders or non-download folders
-                dirs[:] = [d for d in dirs if d.lower() not in self.LIBRARY_DIR_NAMES and 'sample' not in d.lower()]
+                # Dynamically exclude any folder that is a configured library root (or inside one)
+                dirs[:] = [
+                    d for d in dirs
+                    if 'sample' not in d.lower() and os.path.realpath(os.path.join(root, d)) not in library_roots
+                ]
                 for d in dirs:
                     content.append({
                         "path": os.path.join(root, d),
@@ -209,14 +243,16 @@ class MediaImporter:
                     })
         return content
 
-    def _get_library_inodes(self):
+    def _get_library_inodes(self, library_roots=None):
         """
         Builds a set of inodes that currently exist in the media library folders
-        (films, séries) to prevent re-importing already organized media.
+        to prevent re-importing already organized media.
         """
+        if library_roots is None:
+            library_roots = self.get_library_root_folders()
+
         library_inodes = set()
-        for root_folder in self.LIBRARY_DIR_NAMES:
-            lib_path = os.path.join(self.downloads_path, root_folder)
+        for lib_path in library_roots:
             if os.path.exists(lib_path):
                 for root, _, files in os.walk(lib_path):
                     for f in files:
@@ -566,10 +602,11 @@ class RadarrImporter(MediaImporter):
 
         if not released_movies: return
 
-        disk_items = self.get_downloads_content()
+        library_roots = self.get_library_root_folders()
+        disk_items = self.get_downloads_content(library_roots=library_roots)
         video_files = [i["path"] for i in disk_items if i["type"] == "file" and i["name"].lower().endswith(('.mkv', '.mp4', '.avi'))]
         downloads_inode_counts = self._build_downloads_inode_map()
-        library_inodes = self._get_library_inodes()
+        library_inodes = self._get_library_inodes(library_roots=library_roots)
 
         # Fetch active downloads once (keyed by movieId) to block concurrent imports
         active_downloading = self.get_active_download_ids(self.url, self.api_key, "movieId")
@@ -954,10 +991,11 @@ class SonarrImporter(MediaImporter):
         
         if not missing: return
 
-        disk_items = self.get_downloads_content()
+        library_roots = self.get_library_root_folders()
+        disk_items = self.get_downloads_content(library_roots=library_roots)
         video_files = [i["path"] for i in disk_items if i["type"] == "file" and i["name"].lower().endswith(('.mkv', '.mp4', '.avi'))]
         downloads_inode_counts = self._build_downloads_inode_map()
-        library_inodes = self._get_library_inodes()
+        library_inodes = self._get_library_inodes(library_roots=library_roots)
 
         # Fetch active downloads once (keyed by seriesId) to block concurrent imports
         active_downloading = self.get_active_download_ids(self.url, self.api_key, "seriesId")

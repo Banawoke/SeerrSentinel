@@ -90,6 +90,17 @@ class TestImportMatching(unittest.TestCase):
                 dest_dir="/dest"
             ))
 
+    @patch("requests.get")
+    def test_get_library_root_folders_dynamic(self, mock_get):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = [{"path": "/custom/movies"}, {"path": "/custom/tv"}]
+        mock_get.return_value = mock_resp
+
+        roots = self.importer.get_library_root_folders()
+        self.assertIn(os.path.realpath("/custom/movies"), roots)
+        self.assertIn(os.path.realpath("/custom/tv"), roots)
+
 
 if __name__ == "__main__":
     unittest.main()
