@@ -46,6 +46,7 @@ services:
       # - DELETE_NOT_MANAGED_JELLYSEERR=true
       # - PARTIAL_CLEANUP_ENABLED=true
       # - STUCK_DOWNLOAD_MINUTES=10.0
+      # - IMPORT_GRACE_MINUTES=60.0
       # - MAX_DOWNLOAD_HOURS=4.0
       # - DAEMON_INTERVAL_SECONDS=60
       # - SEARCH_INTERVAL_MINUTES=15
@@ -178,7 +179,8 @@ python3 seerr_sentinel.py import --sonarr --force-id 42
 | `KEEP_REQUESTS_OLDER_THAN_DAYS` | optional | Keep Seerr requests older than N days (default: `14`) |
 | `DELETE_NOT_MANAGED_JELLYSEERR` | optional | Allow cleaner to delete media not tracked by Jellyseerr (default: `true`) |
 | `PARTIAL_CLEANUP_ENABLED` | optional | Enable partial series cleanup for fully aired seasons (default: `true`) |
-| `STUCK_DOWNLOAD_MINUTES` | optional | Minutes to wait before removing a download with <= 5% progress (default: `10.0`) |
+| `STUCK_DOWNLOAD_MINUTES` | optional | Minutes to wait before removing a download with <= 5% progress or non-completed warnings (default: `10.0`) |
+| `IMPORT_GRACE_MINUTES` | optional | Minutes to keep completed downloads blocked on title/ID ambiguity so `sentinel_import` can rescue them before blocklisting (default: `60.0`) |
 | `MAX_DOWNLOAD_HOURS` | optional | Maximum hours before a download is removed regardless of progress (default: `4.0`) |
 | `DAEMON_INTERVAL_SECONDS` | optional | How often the background daemon checks the timers (default: `60`) |
 | `SEARCH_INTERVAL_MINUTES` | optional | How frequently the search module runs (default: `15`) |

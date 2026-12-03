@@ -92,7 +92,7 @@ class MediaImporter:
         text = unicodedata.normalize('NFKD', text)
         text = "".join([c for c in text if not unicodedata.combining(c)])
         tokens = re.findall(r'[a-zA-Z0-9]+', text.lower())
-        return [t for t in tokens if t not in self.NOISE_TOKENS and len(t) > 1]
+        return [t for t in tokens if t not in self.NOISE_TOKENS and (len(t) > 1 or t.isdigit())]
 
     def title_matches(self, title, item_name):
         """Check if a title meaningfully matches a filename using token matching."""

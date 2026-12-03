@@ -26,6 +26,11 @@ class TestImportMatching(unittest.TestCase):
         self.assertTrue(self.importer.title_matches("Green Book", "Green Book (2018)"))
         self.assertTrue(self.importer.title_matches("Green Book : Sur les routes du Sud", "Green Book Sur les routes du Sud (2018).mkv"))
 
+    def test_title_matches_preserves_sequel_numbers(self):
+        self.assertFalse(self.importer.title_matches("Camp Rock 2", "Camp Rock (2008) MULTi [1080p] BluRay x264-PopHD.mkv"))
+        self.assertTrue(self.importer.title_matches("Camp Rock 2: The Final Jam", "Camp Rock 2 The Final Jam (2010) MULTi [1080p] BluRay x264-PopHD.mkv"))
+        self.assertTrue(self.importer.title_matches("Camp Rock 2", "Camp Rock 2 The Final Jam (2010) MULTi [1080p] BluRay x264-PopHD.mkv"))
+
     def test_title_matches_blocks_year_only(self):
         # A single 4-digit release year token must NEVER match another film released in the same year
         self.assertFalse(self.importer.title_matches("2018", "Avengers - Infinity War (2018) WEBDL-1080p.mkv"))

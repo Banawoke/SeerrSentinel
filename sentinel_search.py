@@ -32,6 +32,7 @@ COOLDOWN_REQUEST_MINUTES = int(os.environ.get("COOLDOWN_REQUEST_MINUTES", "15"))
 
 # Timeout / stuck download thresholds - Overridable via .env
 STUCK_DOWNLOAD_MINUTES = float(os.environ.get("STUCK_DOWNLOAD_MINUTES", "10.0"))
+IMPORT_GRACE_MINUTES = float(os.environ.get("IMPORT_GRACE_MINUTES", "60.0"))
 MAX_DOWNLOAD_HOURS = float(os.environ.get("MAX_DOWNLOAD_HOURS", "4.0"))
 
 # Cycle Configuration (Quotas per content) - Overridable via .env
@@ -699,12 +700,14 @@ def clean_stuck_downloads(api_key, base_url, app_name, dry_run=False):
                 reason = "Release contains no eligible video files or has a hard import failure."
                 should_blocklist = True
             elif is_import_warning:
-                # Apply grace period of STUCK_DOWNLOAD_MINUTES before blocklisting warning releases.
-                # If added_dt is missing, treat as within grace period so manual additions are not instantly deleted.
-                if not added_dt or age_minutes < STUCK_DOWNLOAD_MINUTES:
+                is_completed = (progress >= 0.99 or r.get("status", "").lower() == "completed")
+                # Completed downloads blocked on title/ID ambiguity get a longer grace period so
+                # sentinel_import can rescue them before clean_stuck_downloads deletes & blocklists them.
+                grace_limit = IMPORT_GRACE_MINUTES if is_completed else STUCK_DOWNLOAD_MINUTES
+                if not added_dt or age_minutes < grace_limit:
                     reason = None
                 else:
-                    reason = f"Release import warning or ambiguity persisted ({age_minutes:.1f}m >= {STUCK_DOWNLOAD_MINUTES}m limit)."
+                    reason = f"Release import warning or ambiguity persisted ({age_minutes:.1f}m >= {grace_limit}m limit)."
                     should_blocklist = True
             elif added_dt and progress <= 0.05 and age_minutes >= STUCK_DOWNLOAD_MINUTES:
                 reason = f"Progress is low ({progress*100:.2f}% <= 5%) after {age_minutes:.1f} minutes (limit: {STUCK_DOWNLOAD_MINUTES}m)."

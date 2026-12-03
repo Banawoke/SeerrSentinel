@@ -255,6 +255,96 @@ class TestStaleQueueImportCleanup(unittest.TestCase):
         self.assertEqual(params.get("removeFromClient"), "true")
         self.assertEqual(params.get("blocklist"), "true", "Exceeding MAX_DOWNLOAD_HOURS must be blocklisted!")
 
+    @patch("sentinel_search.requests.delete")
+    @patch("sentinel_search.requests.get")
+    def test_completed_import_blocked_kept_during_import_grace(self, mock_get, mock_delete):
+        """Completed importBlocked downloads must be kept during IMPORT_GRACE_MINUTES so sentinel_import can rescue them."""
+        mock_queue_resp = MagicMock()
+        mock_queue_resp.status_code = 200
+        added_time = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+        mock_queue_resp.json.return_value = {
+            "records": [
+                {
+                    "id": 106,
+                    "movieId": 880,
+                    "title": "Camp Rock 2 The Final Jam (2010) MULTi [1080p] BluRay x264-PopHD.mkv",
+                    "added": added_time,
+                    "size": 3084829950,
+                    "sizeleft": 0,
+                    "status": "completed",
+                    "trackedDownloadStatus": "warning",
+                    "trackedDownloadState": "importBlocked",
+                    "statusMessages": [
+                        {
+                            "title": "Camp Rock 2 The Final Jam (2010) MULTi [1080p] BluRay x264-PopHD.mkv",
+                            "messages": ["Found matching movie via grab history, but release was matched to movie by ID. Manual Import required."]
+                        }
+                    ]
+                }
+            ]
+        }
+        mock_movie_resp = MagicMock(status_code=200)
+        mock_movie_resp.json.return_value = {"id": 880, "hasFile": False}
+
+        def get_side_effect(url, **kwargs):
+            if "/api/v3/queue" in url:
+                return mock_queue_resp
+            elif "/api/v3/movie" in url:
+                return mock_movie_resp
+            return MagicMock(status_code=404)
+
+        mock_get.side_effect = get_side_effect
+
+        clean_stuck_downloads("test_key", "http://test-radarr:7878", "Radarr", dry_run=False)
+        mock_delete.assert_not_called()
+
+    @patch("sentinel_search.requests.delete")
+    @patch("sentinel_search.requests.get")
+    def test_completed_import_blocked_blocklisted_after_import_grace(self, mock_get, mock_delete):
+        """Completed importBlocked downloads persisting past IMPORT_GRACE_MINUTES are removed and blocklisted."""
+        mock_queue_resp = MagicMock()
+        mock_queue_resp.status_code = 200
+        added_time = (datetime.now(timezone.utc) - timedelta(minutes=70)).isoformat()
+        mock_queue_resp.json.return_value = {
+            "records": [
+                {
+                    "id": 107,
+                    "movieId": 881,
+                    "title": "Unimportable.Movie.2026.mkv",
+                    "added": added_time,
+                    "size": 1000000000,
+                    "sizeleft": 0,
+                    "status": "completed",
+                    "trackedDownloadStatus": "warning",
+                    "trackedDownloadState": "importBlocked",
+                    "statusMessages": [
+                        {
+                            "title": "Unimportable.Movie.2026.mkv",
+                            "messages": ["Movie title mismatch, automatic import is not possible."]
+                        }
+                    ]
+                }
+            ]
+        }
+        mock_movie_resp = MagicMock(status_code=200)
+        mock_movie_resp.json.return_value = {"id": 881, "hasFile": False}
+
+        def get_side_effect(url, **kwargs):
+            if "/api/v3/queue" in url:
+                return mock_queue_resp
+            elif "/api/v3/movie" in url:
+                return mock_movie_resp
+            return MagicMock(status_code=404)
+
+        mock_get.side_effect = get_side_effect
+        mock_delete.return_value = MagicMock(status_code=200)
+
+        clean_stuck_downloads("test_key", "http://test-radarr:7878", "Radarr", dry_run=False)
+        mock_delete.assert_called_once()
+        params = mock_delete.call_args.kwargs.get("params", {})
+        self.assertEqual(params.get("removeFromClient"), "true")
+        self.assertEqual(params.get("blocklist"), "true")
+
 
 def inject_import_error_into_sonarr():
     """

@@ -54,6 +54,7 @@ _ALL_OPTIONAL_VARS = {
     "DELETE_NOT_MANAGED_JELLYSEERR": "true",
     "PARTIAL_CLEANUP_ENABLED": "true",
     "STUCK_DOWNLOAD_MINUTES": "10.0",
+    "IMPORT_GRACE_MINUTES": "60.0",
     "MAX_DOWNLOAD_HOURS": "4.0",
     "DAEMON_INTERVAL_SECONDS": "60",
     "SEARCH_INTERVAL_MINUTES": "15",
@@ -473,13 +474,12 @@ def main() -> None:
                 print(f"  SeerrSentinel  ›  DAEMON ACTIVATED AT {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
                 print(f"{separator}\n")
 
-            if run_search:
-                print(f"▶  [1/3] SEARCH (Executed)")
-                _update_run("search")
-                search_args = ["--dry-run"] if args.dry_run else []
-                rc1 = _run_script("sentinel_search.py", search_args)
+            if run_import:
+                print(f"▶  [1/3] IMPORT (Executed)")
+                _update_run("import")
+                rc3 = _run_script("sentinel_import.py")
             elif not is_daemon:
-                print(f"▶  [1/3] SEARCH (Skipped - Interval {s_interval}m not reached)")
+                print(f"▶  [1/3] IMPORT (Skipped - Interval {i_interval}m not reached)")
 
             if run_clean:
                 print(f"\n▶  [2/3] CLEAN (Executed)")
@@ -489,12 +489,13 @@ def main() -> None:
             elif not is_daemon:
                 print(f"\n▶  [2/3] CLEAN (Skipped - Interval {c_interval}m not reached)")
 
-            if run_import:
-                print(f"\n▶  [3/3] IMPORT (Executed)")
-                _update_run("import")
-                rc3 = _run_script("sentinel_import.py")
+            if run_search:
+                print(f"\n▶  [3/3] SEARCH (Executed)")
+                _update_run("search")
+                search_args = ["--dry-run"] if args.dry_run else []
+                rc1 = _run_script("sentinel_search.py", search_args)
             elif not is_daemon:
-                print(f"\n▶  [3/3] IMPORT (Skipped - Interval {i_interval}m not reached)")
+                print(f"\n▶  [3/3] SEARCH (Skipped - Interval {s_interval}m not reached)")
 
             return max(rc1, rc2, rc3), True
 
