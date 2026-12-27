@@ -41,6 +41,7 @@ class MediaImporter:
         self.downloads_path = _cfg["DOWNLOADS_PATH"]
         self.tmdb_key = _cfg["TMDB_API_KEY"]
         self.tmdb_cache = {}
+        self.tmdb_resolve_cache = {}
 
     def get_library_root_folders(self):
         """
@@ -146,6 +147,49 @@ class MediaImporter:
                 clean_titles.add(target_title)
 
         return clean_titles
+
+    def resolve_tmdb_id(self, item, media_type):
+        tmdb_id = item.get("tmdbId")
+        if tmdb_id and int(tmdb_id) > 0:
+            return int(tmdb_id)
+        if not self.tmdb_key:
+            return 0
+
+        if media_type == "tv":
+            candidates = (
+                ("tvdb_id", item.get("tvdbId"), "TVDB", "tv_results"),
+                ("imdb_id", item.get("imdbId"), "IMDb", "tv_results"),
+            )
+        elif media_type == "movie":
+            candidates = (
+                ("imdb_id", item.get("imdbId"), "IMDb", "movie_results"),
+            )
+        else:
+            candidates = ()
+
+        for ext_source, ext_id, label, result_key in candidates:
+            if not ext_id:
+                continue
+            cache_key = (media_type, ext_source, str(ext_id))
+            if cache_key in self.tmdb_resolve_cache:
+                cached = self.tmdb_resolve_cache[cache_key]
+                if cached:
+                    return cached
+                continue
+            try:
+                url = f"https://api.themoviedb.org/3/find/{ext_id}?api_key={self.tmdb_key}&external_source={ext_source}"
+                resp = requests.get(url, timeout=10)
+                if resp.status_code == 200:
+                    results = resp.json().get(result_key, [])
+                    if results and "id" in results[0]:
+                        resolved = int(results[0]["id"])
+                        self.tmdb_resolve_cache[cache_key] = resolved
+                        print(f"  [RESOLVE] '{item.get('title')}' ({label} {ext_id}) -> TMDB ID resolved to {resolved}")
+                        return resolved
+                    self.tmdb_resolve_cache[cache_key] = 0
+            except Exception as e:
+                print(f"  [WARN] Failed to resolve TMDB ID for '{item.get('title')}' via {label} ID {ext_id}: {e}")
+        return 0
 
     def get_tmdb_aliases(self, tmdb_id, media_type):
         """
@@ -636,8 +680,9 @@ class RadarrImporter(MediaImporter):
             if ":" in m["title"]: raw_titles.add(m["title"].split(":")[0].strip())
 
             # TMDB
-            tmdb_id = m.get("tmdbId")
+            tmdb_id = self.resolve_tmdb_id(m, 'movie')
             if tmdb_id:
+                m["tmdbId"] = tmdb_id
                 aliases = self.get_tmdb_aliases(tmdb_id, 'movie')
                 raw_titles.update(aliases)
 
@@ -1023,8 +1068,9 @@ class SonarrImporter(MediaImporter):
                 for alt in s['alternateTitles']: 
                     if 'title' in alt: raw_titles.add(alt['title'])
 
-            tmdb_id = s.get("tmdbId")
+            tmdb_id = self.resolve_tmdb_id(s, 'tv')
             if tmdb_id:
+                s["tmdbId"] = tmdb_id
                 raw_titles.update(self.get_tmdb_aliases(tmdb_id, 'tv'))
             
             # Clean and filter titles to avoid false positives (non-Latin, year-only, etc.)

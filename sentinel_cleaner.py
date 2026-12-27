@@ -273,20 +273,26 @@ def resolve_sonarr_series_tmdb_id(series, tmdb_api_key):
     tmdb_id = series.get("tmdbId")
     if tmdb_id and int(tmdb_id) > 0:
         return int(tmdb_id)
-    tvdb_id = series.get("tvdbId")
-    if tvdb_id and tmdb_api_key:
+    if not tmdb_api_key:
+        return 0
+    for external_source, external_id, label in (
+        ("tvdb_id", series.get("tvdbId"), "TVDB"),
+        ("imdb_id", series.get("imdbId"), "IMDb"),
+    ):
+        if not external_id:
+            continue
         try:
-            url = f"https://api.themoviedb.org/3/find/{tvdb_id}?api_key={tmdb_api_key}&external_source=tvdb_id"
+            url = f"https://api.themoviedb.org/3/find/{external_id}?api_key={tmdb_api_key}&external_source={external_source}"
             resp = requests.get(url, timeout=10)
             if resp.status_code == 200:
                 results = resp.json().get("tv_results", [])
                 if results and "id" in results[0]:
                     resolved = int(results[0]["id"])
-                    print(f"  [RESOLVE] Series '{series.get('title')}' (TVDB {tvdb_id}) -> TMDB ID resolved to {resolved}")
+                    print(f"  [RESOLVE] Series '{series.get('title')}' ({label} {external_id}) -> TMDB ID resolved to {resolved}")
                     series["tmdbId"] = resolved
                     return resolved
         except Exception as e:
-            print(f"  [WARN] Failed to resolve TMDB ID for '{series.get('title')}' via TVDB ID {tvdb_id}: {e}")
+            print(f"  [WARN] Failed to resolve TMDB ID for '{series.get('title')}' via {label} ID {external_id}: {e}")
     return 0
 
 def get_all_sonarr_series_with_status(api_key, base_url):

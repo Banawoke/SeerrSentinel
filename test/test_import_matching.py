@@ -4,7 +4,20 @@ import os
 import tempfile
 import shutil
 
+for _k, _v in {
+    "DOWNLOADS_PATH": "/tmp/test_downloads",
+    "TMDB_API_KEY": "fake_tmdb_key",
+    "RADARR_API_KEY": "fake_radarr_key",
+    "RADARR_URL": "http://127.0.0.1:7878",
+    "SONARR_API_KEY": "fake_sonarr_key",
+    "SONARR_URL": "http://127.0.0.1:8989",
+    "JELLYSEER_API_KEY": "fake_jellyseerr_key",
+    "JELLYSEER_URL": "http://127.0.0.1:5055",
+}.items():
+    os.environ.setdefault(_k, _v)
+
 from sentinel_import import MediaImporter
+from sentinel_cleaner import resolve_sonarr_series_tmdb_id
 
 
 class TestImportMatching(unittest.TestCase):
@@ -105,6 +118,64 @@ class TestImportMatching(unittest.TestCase):
         roots = self.importer.get_library_root_folders()
         self.assertIn(os.path.realpath("/custom/movies"), roots)
         self.assertIn(os.path.realpath("/custom/tv"), roots)
+
+    @patch("requests.get")
+    def test_resolve_tmdb_id_existing_short_circuits(self, mock_get):
+        item = {"title": "Existing", "tmdbId": 42, "tvdbId": 99, "imdbId": "tt0000042"}
+        self.assertEqual(self.importer.resolve_tmdb_id(item, "tv"), 42)
+        mock_get.assert_not_called()
+
+    @patch("requests.get")
+    def test_resolve_tmdb_id_tv_tvdb_success(self, mock_get):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"tv_results": [{"id": 555}]}
+        mock_get.return_value = resp
+
+        item = {"title": "Show", "tmdbId": 0, "tvdbId": 123, "imdbId": "tt0000123"}
+        self.assertEqual(self.importer.resolve_tmdb_id(item, "tv"), 555)
+        self.assertEqual(self.importer.resolve_tmdb_id(item, "tv"), 555)
+        self.assertEqual(mock_get.call_count, 1)
+        self.assertIn("external_source=tvdb_id", mock_get.call_args[0][0])
+
+    @patch("requests.get")
+    def test_resolve_tmdb_id_tv_imdb_fallback_and_cache(self, mock_get):
+        tvdb_resp = MagicMock(status_code=200)
+        tvdb_resp.json.return_value = {"tv_results": []}
+        imdb_resp = MagicMock(status_code=200)
+        imdb_resp.json.return_value = {"tv_results": [{"id": 108888}]}
+        mock_get.side_effect = [tvdb_resp, imdb_resp]
+
+        item = {"title": "Would You Rather", "tmdbId": 0, "tvdbId": 384470, "imdbId": "tt13652276"}
+        self.assertEqual(self.importer.resolve_tmdb_id(item, "tv"), 108888)
+        self.assertEqual(self.importer.resolve_tmdb_id(item, "tv"), 108888)
+        self.assertEqual(mock_get.call_count, 2)
+        self.assertIn("external_source=tvdb_id", mock_get.call_args_list[0][0][0])
+        self.assertIn("external_source=imdb_id", mock_get.call_args_list[1][0][0])
+
+    @patch("requests.get")
+    def test_resolve_tmdb_id_movie_imdb_fallback(self, mock_get):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"movie_results": [{"id": 9999}]}
+        mock_get.return_value = resp
+
+        item = {"title": "Movie", "tmdbId": 0, "imdbId": "tt9999999"}
+        self.assertEqual(self.importer.resolve_tmdb_id(item, "movie"), 9999)
+        self.assertIn("external_source=imdb_id", mock_get.call_args[0][0])
+
+    @patch("requests.get")
+    def test_cleaner_resolve_sonarr_series_imdb_fallback(self, mock_get):
+        tvdb_resp = MagicMock(status_code=200)
+        tvdb_resp.json.return_value = {"tv_results": []}
+        imdb_resp = MagicMock(status_code=200)
+        imdb_resp.json.return_value = {"tv_results": [{"id": 108888}]}
+        mock_get.side_effect = [tvdb_resp, imdb_resp]
+
+        series = {"title": "Would You Rather", "tmdbId": 0, "tvdbId": 384470, "imdbId": "tt13652276"}
+        resolved = resolve_sonarr_series_tmdb_id(series, "fake_tmdb_key")
+        self.assertEqual(resolved, 108888)
+        self.assertEqual(series["tmdbId"], 108888)
+        self.assertIn("external_source=tvdb_id", mock_get.call_args_list[0][0][0])
+        self.assertIn("external_source=imdb_id", mock_get.call_args_list[1][0][0])
 
 
 if __name__ == "__main__":
