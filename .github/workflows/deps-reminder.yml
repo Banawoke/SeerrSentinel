@@ -1,0 +1,151 @@
+name: Security & Dependency Reminder
+
+on:
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Audit Python CVEs (pip-audit) & GitHub Actions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pip-audit
+        run: python3 -m pip install --upgrade pip pip-audit
+
+      - name: Run pip-audit, check GitHub Actions and notify
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - << 'EOF'
+          import glob, json, os, re, subprocess, urllib.error, urllib.request
+
+          repo_full = os.environ.get("GITHUB_REPOSITORY", "unknown")
+          gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+          webhook = os.environ.get("DISCORD_WEBHOOK", "").strip()
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+
+          vulns = []
+          if os.path.isfile("requirements.txt"):
+              res = subprocess.run(
+                  ["python3", "-m", "pip_audit", "-r", "requirements.txt", "--format", "json", "--progress-spinner", "off"],
+                  capture_output=True, text=True, check=False
+              )
+              if not res.stdout.strip():
+                  raise RuntimeError(f"pip-audit produced no JSON (rc={res.returncode}): {res.stderr.strip()}")
+              audit = json.loads(res.stdout)
+              for dep in audit.get("dependencies", []):
+                  for v in dep.get("vulns", []):
+                      fix = ", ".join(v.get("fix_versions") or []) or "no fix yet"
+                      vulns.append(f"- `{dep['name']}=={dep['version']}` : **{v.get('id', '?')}** (fix: `{fix}`)")
+
+          used = {}
+          pattern = re.compile(r"uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/[^\s@]+)?@([A-Za-z0-9_.-]+)")
+          for wf in sorted(glob.glob(".github/workflows/*.y*ml")):
+              with open(wf, encoding="utf-8") as fh:
+                  for m in pattern.finditer(fh.read()):
+                      action, ref = m.group(1), m.group(2)
+                      used.setdefault(action, set()).add(ref)
+
+          def major_of(tag):
+              m = re.match(r"^v?(\d+)", tag)
+              return int(m.group(1)) if m else None
+
+          headers = {"Accept": "application/vnd.github+json", "User-Agent": "deps-reminder"}
+          if gh_token:
+              headers["Authorization"] = f"Bearer {gh_token}"
+
+          outdated = []
+          for action, refs in sorted(used.items()):
+              url = f"https://api.github.com/repos/{action}/releases/latest"
+              try:
+                  req = urllib.request.Request(url, headers=headers)
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      latest = json.loads(resp.read().decode("utf-8")).get("tag_name", "")
+              except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+                  continue
+              if not latest:
+                  continue
+              latest_maj = major_of(latest)
+              for ref in sorted(refs):
+                  ref_maj = major_of(ref)
+                  if ref_maj is not None and latest_maj is not None:
+                      if ref_maj < latest_maj:
+                          outdated.append(f"- `{action}` : `{ref}` → `{latest}`")
+                  elif ref != latest:
+                      outdated.append(f"- `{action}` : `{ref}` → `{latest}`")
+
+          if not vulns and not outdated:
+              msg = "No pip-audit vulnerabilities found and all GitHub Actions are up to date (major)."
+              print(msg)
+              if step_summary:
+                  with open(step_summary, "a", encoding="utf-8") as sf:
+                      sf.write(f"### Security & Dependency Audit\n{msg}\n")
+              raise SystemExit(0)
+
+          sections = []
+          if vulns:
+              sections.append(f"🚨 **[Python Security — {repo_full}]** {len(vulns)} vulnerability(ies) found by `pip-audit`:\n" + "\n".join(vulns[:15]))
+          if outdated:
+              sections.append(f"📦 **[GitHub Actions — {repo_full}]** {len(outdated)} major update(s) available:\n" + "\n".join(outdated[:10]))
+          summary = "\n\n".join(sections)
+          print(summary)
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as sf:
+                  sf.write(summary + "\n")
+
+          if not webhook:
+              print("::warning::DISCORD_WEBHOOK secret not configured; notification skipped.")
+              if vulns:
+                  raise SystemExit(1)
+              raise SystemExit(0)
+
+          payload = {"content": summary[:1950]}
+          req = urllib.request.Request(
+              webhook,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json", "User-Agent": "GitHub-Actions"},
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print(f"Discord notification sent: HTTP {resp.status}")
+          EOF
+
+      - name: Notify Discord on audit failure
+        if: failure()
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: |
+          python3 -c "
+          import os, json, urllib.request
+          webhook_url = os.environ.get('DISCORD_WEBHOOK', '').strip()
+          if not webhook_url:
+              exit(0)
+          run_id = os.environ.get('GITHUB_RUN_ID', '')
+          repo = os.environ.get('GITHUB_REPOSITORY', '')
+          server = os.environ.get('GITHUB_SERVER_URL', 'https://github.com')
+          payload = {
+              'content': f'🚨 **[Security Audit Failed — {repo}]**\\n🔗 **Logs:** {server}/{repo}/actions/runs/{run_id}'
+          }
+          req = urllib.request.Request(
+              webhook_url,
+              data=json.dumps(payload).encode('utf-8'),
+              headers={'Content-Type': 'application/json', 'User-Agent': 'GitHub-Actions'}
+          )
+          try:
+              with urllib.request.urlopen(req) as resp:
+                  print(f'Discord failure alert sent: HTTP {resp.status}')
+          except Exception as exc:
+              print(f'Discord notification error: {exc}')
+          "
