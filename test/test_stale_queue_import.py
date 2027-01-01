@@ -5,7 +5,7 @@ Test & simulation script for stale queue import cleanup on Sonarr / Radarr.
 This script allows you to:
 1. Run Unit Tests (using unittest + mocks) offline.
 2. Inject a REAL import error into Sonarr activity queue and LEAVE IT THERE
-   so you can inspect it in your Sonarr Web UI (http://10.2.1.9:8989/activity/queue).
+   so you can inspect it in your Sonarr Web UI (http://localhost:8989/activity/queue).
 3. Test clearing stale queue items with SeerrSentinel.
 
 Usage:
@@ -39,7 +39,7 @@ from sentinel_search import clean_stuck_downloads
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
-SONARR_URL = os.environ.get("SONARR_URL", "http://10.2.1.9:8989")
+SONARR_URL = os.environ.get("SONARR_URL", "http://localhost:8989")
 SONARR_API_KEY = os.environ.get("SONARR_API_KEY")
 
 
@@ -390,8 +390,10 @@ def inject_import_error_into_sonarr():
         return
 
     # Add to Transmission via RPC
-    tr_url = "http://172.17.0.1:804/transmission/rpc"
-    auth = ("antoine", "spartane118")
+    tr_url = os.environ.get("TRANSMISSION_RPC_URL", "http://127.0.0.1:9091/transmission/rpc")
+    tr_user = os.environ.get("TRANSMISSION_USERNAME", "")
+    tr_pass = os.environ.get("TRANSMISSION_PASSWORD", "")
+    auth = (tr_user, tr_pass) if (tr_user or tr_pass) else None
 
     try:
         r1 = requests.post(tr_url, auth=auth)
